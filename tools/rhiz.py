@@ -18,7 +18,7 @@ Forge-agnostic. Nothing here hardcodes a host beyond a *default* URL:
   $RHIZ_TOOLS_URL  — where rhizome lives (default: the GitHub origin). Point it at
                      a Forgejo/Gitea/self-hosted instance to switch forges; git,
                      the channel branch, and the tools are otherwise identical.
-  $RHIZ_TOOLS_REF  — channel/ref to track (default: tools-stable). A SHA here is
+  $RHIZ_TOOLS_REF  — channel/ref to track (default: tools-stable). A full SHA here is
                      the escape-hatch for temporarily pinning during a risky bump.
   $RHIZ_TOOLS_PATH — an existing local rhizome checkout (e.g. a sibling clone);
                      used as-is for dev speed. CI's source of truth is the channel.
@@ -73,6 +73,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 CHANNEL_DEFAULT = "tools-stable"
@@ -259,19 +261,154 @@ def resolve_rhizome_tier(root: Path) -> tuple[Path | None, str, str]:
     return None, "cache", str(root / ".rhiz-tools" / "rhizome")
 
 
+def _means_one_thing(ref: str) -> bool:
+    """Whether `ref` names a commit or a ref whole: a full object id, or a name that begins `refs/`."""
+    return ref.startswith("refs/") or (len(ref) in (40, 64) and set(ref) <= set("0123456789abcdefABCDEF"))
+
+
+# What git reads before `-C`: a git hook in a linked worktree has them set, and they name the PRODUCT's repo.
+_GIT_PLACES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+
+
+def _git_env(**more: str) -> dict:
+    return {**{k: v for k, v in os.environ.items() if k not in _GIT_PLACES}, **more}
+
+
+def _cache_git(cache: Path, *args: str, **kw):
+    """git in the tools cache `cache`, and in no repository above the folder it is (or is a link to). The cache stands
+    inside the product's repo, so where its `.git` is none (yet) git went up to that one: it re-pointed the product's
+    origin, detached its HEAD and replaced its files, exit 0 (`sedge-0107`)."""
+    env = _git_env(GIT_CEILING_DIRECTORIES=str(cache.resolve().parent), **kw.pop("more", {}))
+    return subprocess.run(["git", "-C", str(cache), *args], env=env, **kw)
+
+
+UNSAFE = "another user's"                                      # `_commit` where git will not say, for the owner's sake
+
+
+def _commit(cache: Path) -> str:
+    """The commit `cache` stands at, "" where it is no cache: no repository, no commit, or one whose files were never
+    written out (no index: a clone that was cut). One that git calls unsafe, another user's, IS one: the next git on it
+    stops with git's own words. A git that takes no `safe.directory` from its command line (2.35.3) will not name its
+    commit, and then the answer is `UNSAFE`."""
+    if not (cache / ".git").exists():
+        return ""
+    said = _cache_git(cache, "-c", "safe.directory=*", "rev-parse", "HEAD^{commit}", "--git-path", "index",
+                      capture_output=True, text=True, more={"LC_ALL": "C"})
+    if said.returncode != 0 and ("dubious ownership" in said.stderr or "unsafe repository" in said.stderr):
+        return UNSAFE
+    sha, _, index = said.stdout.strip().partition("\n")
+    return sha if said.returncode == 0 and (cache / index).is_file() else ""
+
+
+def _sweep(tools: Path) -> None:
+    """What a run that was killed was making (`make_cache`; any other takes its own away), a day after."""
+    for old in tools.glob("making-*"):
+        try:
+            if time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:                                          # its run has just taken it away
+            pass
+
+
+def _set_aside(cache: Path) -> None:
+    """Move what stands in the cache's place beside it, and say so. Another run may do the same between the caller's look
+    and this move, and have its cache there by then: that one is put back (`sedge-0125`)."""
+    aside = cache.with_name(f"set-aside-{time.time_ns()}")
+    try:
+        cache.rename(aside)
+    except FileNotFoundError:                                    # the other run has moved it, and says so itself
+        return
+    what = "was no tools cache; what stood there"
+    if _commit(aside):
+        try:
+            aside.rename(cache)
+            return
+        except OSError:                                          # a third run's is there by now
+            what = "is made by several runs at once; one of theirs"
+    print(f"rhiz: {cache} {what} is kept in {aside}", file=sys.stderr)
+
+
+def make_cache(cache: Path, url: str, ref: str, **kw) -> bool:
+    """The tools cache, made BESIDE its place and moved there whole: a run that is cut, or fails, leaves nothing that a
+    later one or one at the same time could take for a cache (`sedge-0098`, `sedge-0107`). Where another run's is there by
+    then, that one stays, and the answer is whether it stands at the commit made here: one at another ref is the caller's
+    to fetch into. Anything else that stood there is KEPT, renamed, and said; only once the new one is whole, so with no
+    network it stays where it is. `kw` goes to each `subprocess.run`."""
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    _sweep(cache.parent)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=str(cache.parent)) as d:
+        new = Path(d) / cache.name
+        if _means_one_thing(ref):
+            # `git clone --branch` takes a branch's or a tag's short name alone, so a pinned commit id, the escape hatch
+            # this file's head names, failed on a repo's first run. The hash format is the pin's, not the user's default.
+            subprocess.run(["git", "init", "-q", str(new)], check=True,
+                           env=_git_env(GIT_DEFAULT_HASH="sha256" if len(ref) == 64 else "sha1"), **kw)
+            _cache_git(new, "remote", "add", "origin", url, check=True, **kw)
+            _cache_git(new, "fetch", "--depth", "1", "origin", ref, check=True, **kw)
+            _cache_git(new, "checkout", "-q", "FETCH_HEAD", check=True, **kw)
+        else:
+            try:
+                subprocess.run(["git", "clone", "--depth", "1", "--branch", ref, url, str(new)], check=True, env=_git_env(), **kw)
+            except subprocess.CalledProcessError:
+                if len(ref) > 6 and set(ref) <= set("0123456789abcdefABCDEF"):
+                    print(f"rhiz: is `{ref}` a commit? A remote is asked for one by its full id alone", file=sys.stderr)
+                raise
+        mine = _commit(new)
+        there = _commit(cache)
+        if there == UNSAFE:                                      # sound for all we know: it stays, and git says why
+            _cache_git(cache, "rev-parse", "HEAD^{commit}", check=True, **kw)
+        if mine in ("", UNSAFE):                                 # a git that reads not even its own (`sedge-0125`)
+            _cache_git(new, "rev-parse", "HEAD^{commit}", check=True, **kw)
+            raise RuntimeError(f"rhiz: the tools cache made from {url} at {ref} is not whole")
+        if not there and (cache.is_symlink() or cache.is_file() or (cache.is_dir() and any(cache.iterdir()))):
+            _set_aside(cache)
+        try:
+            new.rename(cache)                                    # refused where another run's is there
+        except OSError:
+            if not _commit(cache):
+                raise
+            return _commit(cache) == mine
+    return True
+
+
+def _fetch_channel(cache: Path, ref: str) -> None:
+    """Fetch the channel into `cache`'s FETCH_HEAD: the BRANCH of that name, which is what the first run's
+    `git clone --branch` took. Git gives a short name to a tag before a branch, so a tag named as the channel
+    replaced the toolchain from the second run on (`sedge-0094`).
+
+    `$RHIZ_TOOLS_REF` and the binding may also pin a commit or a tag. A full object id and a name that begins
+    `refs/` mean one thing and are fetched as they are: asked for as a branch first, a branch somebody pushed under
+    that name would replace the pin. Any other name is fetched as given only once the remote has SAID that it
+    holds no such branch (asked, not read from git's words, which differ between versions). A remote that cannot be
+    asked raises: no network is no reason to take something else. Git writes to stderr itself throughout, so a
+    sign-in it asks for is seen while it waits."""
+    fetch = ("fetch", "--depth", "1", "origin")
+    if _means_one_thing(ref):
+        _cache_git(cache, *fetch, ref, check=True)
+        return
+    branch = f"refs/heads/{ref}"
+    p = _cache_git(cache, *fetch, branch)
+    if p.returncode == 0:
+        return
+    asked = _cache_git(cache, "ls-remote", "origin", branch, stdout=subprocess.PIPE)
+    # By its whole name: git matches the one asked for as a tail, so another branch may answer (`sedge-0088`;
+    # `rhiz_remote_ref.tip`, which a copied bootstrap has not beside it).
+    held = [line.partition(b"\t")[2] for line in asked.stdout.split(b"\n")]
+    if asked.returncode != 0 or os.fsencode(branch) in held:
+        p.check_returncode()
+    print(f"rhiz: origin has no branch `{ref}`, so it is fetched as given (a tag)", file=sys.stderr)
+    _cache_git(cache, *fetch, ref, check=True)
+
+
 def resolve_rhizome(root: Path) -> Path:
     path, tier, _ = resolve_rhizome_tier(root)
     if tier != "cache":
         return path
     cache = root / ".rhiz-tools" / "rhizome"
     ref = channel(root)
-    if not (cache / ".git").exists():
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", ref, tools_url(root), str(cache)],
-            check=True,
-        )
-    else:
+    _sweep(cache.parent)
+    if _commit(cache) or not make_cache(cache, tools_url(root), ref):
         # The cache's `origin` is DERIVED from the resolved URL, so it has to be
         # reconciled rather than trusted. A cache cloned before the channel moved
         # repos keeps fetching the repo it was cloned from forever — and once the
@@ -279,20 +416,15 @@ def resolve_rhizome(root: Path) -> Path:
         # for months breaks on a ref it never names. Re-point on disagreement; the
         # resolved URL wins, because it is what every other path here already obeys.
         want = tools_url(root)
-        have = subprocess.run(
-            ["git", "-C", str(cache), "remote", "get-url", "origin"],
-            capture_output=True, text=True,
-        ).stdout.strip()
+        have = _cache_git(cache, "remote", "get-url", "origin", capture_output=True, text=True).stdout.strip()
         if have and have != want:
             print(
                 f"rhiz: cache origin moved — re-pointing {have} → {want}",
                 file=sys.stderr,
             )
-            subprocess.run(
-                ["git", "-C", str(cache), "remote", "set-url", "origin", want], check=True
-            )
-        subprocess.run(["git", "-C", str(cache), "fetch", "--depth", "1", "origin", ref], check=True)
-        subprocess.run(["git", "-C", str(cache), "checkout", "-q", "FETCH_HEAD"], check=True)
+            _cache_git(cache, "remote", "set-url", "origin", want, check=True)
+        _fetch_channel(cache, ref)
+        _cache_git(cache, "checkout", "-q", "FETCH_HEAD", check=True)
     return cache
 
 
@@ -301,7 +433,22 @@ def _run(args) -> int:
     use this; the full `_run` — with the maintain loop's observer-effect suppression —
     lives in `rhiz_dispatch.py` beside the loop that needs it."""
     print("+ " + " ".join(str(a) for a in args), file=sys.stderr)
-    return subprocess.run(args).returncode
+    return subprocess.run(_launched(args)).returncode
+
+
+def _launched(args) -> list:
+    """The by-path `[py, <checkout>/tools/<tool>.py, ...]` through that checkout's
+    `hook-launch.py` when it has one, so the tool loads from its cached .pyc (`pando-1131`).
+    Kept here and not imported: this bootstrap is copied into child repos on its own.
+    `rhiz_dispatch._launched` is the same rule for the forwarded subcommands."""
+    args = list(args)
+    if len(args) < 2 or not Path(str(args[0])).name.startswith("python"):
+        return args
+    tool = Path(str(args[1]))
+    if tool.suffix != ".py" or tool.parent.name != "tools" or not tool.is_file():
+        return args
+    launch = tool.parent.parent / HOOK_REL / "hook-launch.py"
+    return [args[0], str(launch), *args[1:]] if launch.is_file() else args
 
 
 # ------------------------------------------------------------------ hook entrypoint
@@ -391,9 +538,13 @@ def cmd_hook(rest: list[str]) -> int:
     # FAST PATH — do not touch stdin, do not touch the network. execv replaces this
     # process, so the adapter inherits the payload on fd 0 exactly as the harness sent
     # it and there is no second copy of anything.
+    # Through `hook-launch.py` when the cache carries it, so the adapter loads from its cached
+    # `.pyc` rather than being compiled on every firing (pando-0988 step a).
+    launch = adapter.with_name("hook-launch.py")
+    pre = [str(launch)] if launch.is_file() else []
     if adapter.is_file():
         try:
-            os.execv(py, [py, str(adapter), *rest[1:]])
+            os.execv(py, [py, *pre, str(adapter), *rest[1:]])
         except OSError:
             return subprocess.run([py, str(adapter), *rest[1:]]).returncode
 
@@ -458,10 +609,52 @@ def cmd_hook(rest: list[str]) -> int:
     return 0
 
 
+NATIVE_TRIED = "RHIZ_NATIVE_TRIED"       # `<sub>`: the compiled `rhiz` had this call (rhiz_dispatch._native's mark)
+NATIVE_PY = "RHIZ_NATIVE_PY"             # the interpreter a hand-back runs and echoes (pando-1195 review R8)
+NATIVE_OFF = "RHIZ_PYTHON"               # `1`: answer in Python (the suite's reference runs)
+
+
+def _native_rhiz() -> Path | None:
+    """This checkout's compiled `rhiz` (`tools/rust/rhiz-cli`, pando-1148) where it is built from the source
+    the checkout holds now, else None. Its place is `tools/rhiz_cargo_target.py`'s, computed here because this
+    bootstrap is copied into child repos and imports nothing of the tools (bracken-1183)."""
+    target = os.environ.get("RHIZ_CARGO_TARGET") or str(_bootstrap_repo() / ".rhiz" / "cargo-target")
+    native = Path(target) / "release" / "rhiz"
+    if not os.access(native, os.X_OK):
+        return None
+    try:
+        p = subprocess.run([str(native), "--fresh"], capture_output=True, text=True, timeout=5,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return native if p.stdout.startswith("fresh:") else None
+
+
+def _to_native(argv: list) -> None:
+    """Hand this call to the compiled `rhiz` where it is built and fresh, as the `~/.local/bin/rhiz` shim does
+    (`setup-rhiz-shim.sh`), so `python3 tools/rhiz.py ...` also runs the ports (tendril-0081). It marks the call
+    as `rhiz_dispatch._native` does (`RHIZ_NATIVE_TRIED=<sub>`, `RHIZ_NATIVE_PY`): the binary answers what it
+    ports and hands the rest back as `python3 tools/rhiz.py` with that mark, and a call so marked for its own
+    subcommand is answered in Python, here and in the dispatcher, never sent back. A tool it starts for another
+    subcommand may hand off again. Returns only where the call stays here."""
+    sub = argv[0]
+    if os.environ.get(NATIVE_TRIED) == sub or os.environ.get(NATIVE_OFF) == "1":
+        return
+    native = _native_rhiz()
+    if native is None:
+        return
+    env = {**os.environ, NATIVE_TRIED: sub, NATIVE_PY: sys.executable or "python3"}
+    try:
+        os.execve(str(native), [str(native), *argv], env)
+    except OSError:
+        return
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
+    _to_native(sys.argv[1:])
     sub, rest = sys.argv[1], sys.argv[2:]
 
     if sub == "channel":
